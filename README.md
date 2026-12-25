@@ -1,6 +1,8 @@
 # fix-dsh-deps
 Fixed pnpm resolution failures for the DSH profile plugin caused by metadata lag on npmmirror
 
+修复 DSH profile 插件依赖因 npmmirror 元数据滞后导致的 pnpm 解析失败。
+
 背景:
   DSH 的插件更新器（update-checker）会把新版本装进 node_modules 并改写 package.json 的
   dependencies，但不回写 pnpm-lock.yaml；而 npmmirror 对部分包同步滞后（甚至长期不同步），
@@ -18,6 +20,9 @@ Fixed pnpm resolution failures for the DSH profile plugin caused by metadata lag
      NO_MATCHING_VERSION，继续钉 URL 并重试（直到成功或达到 --max-rounds）。
   3. `pnpm install --frozen-lockfile` 验证 lockfile 与 manifest 一致、供应链策略通过。
   4. 改写前自动备份 package.json / pnpm-lock.yaml / pnpm-workspace.yaml（带时间戳后缀）。
+  5. Windows 上若 profile 目录残留 DSH 沙箱权限（根上有 Everyone 的 DENY DC 和 S-1-4-*
+     授权，普通终端/插件管理器的 pnpm 会报 ERR_PNPM_EPERM importPackage），先备份 ACL，
+     再用 icacls 重置为继承权限并恢复 Medium 完整性级别，然后重试 pnpm install。
 
 用法:
   python fix-dsh-deps.py                # 修复默认 profile（~/.dsh/profiles/desktop）
