@@ -19,6 +19,9 @@
      NO_MATCHING_VERSION，继续钉 URL 并重试（直到成功或达到 --max-rounds）。
   3. `pnpm install --frozen-lockfile` 验证 lockfile 与 manifest 一致、供应链策略通过。
   4. 改写前自动备份 package.json / pnpm-lock.yaml / pnpm-workspace.yaml（带时间戳后缀）。
+  5. Windows 上若 profile 目录残留 DSH 沙箱权限（根上有 Everyone 的 DENY DC 和 S-1-4-*
+     授权，普通终端/插件管理器的 pnpm 会报 ERR_PNPM_EPERM importPackage），先备份 ACL，
+     再用 icacls 重置为继承权限并恢复 Medium 完整性级别，然后重试 pnpm install。
 
 用法:
   python fix-dsh-deps.py                # 修复默认 profile（~/.dsh/profiles/desktop）
@@ -369,6 +372,100 @@ def run_pnpm(args, cwd: str, timeout: float = 900.0):
     return p.returncode, out
 
 
+# --------------------------------------------------------------------------
+# Windows: profile 目录残留 DSH 沙箱 ACL 导致的 pnpm EPERM 修复
+# --------------------------------------------------------------------------
+# 症状:
+#   [ERR_PNPM_EPERM] [importPackage ...\node_modules\<pkg>] EPERM: operation not permitted,
+#     rename '...\<pkg>_tmp_<pid>_<n>' -> '...\<pkg>'
+#   或 EPERM, Permission denied: '...\<pkg>_tmp_<pid>_<n>\lib'
+# 原因: profile 目录被 DSH 沙箱当成 workspace 授权过，根上有显式 ACE:
+#   Everyone:(CI)(DENY)(DC)            # 拒绝所有人删除子项（DC=DeleteSubdirectoriesAndFiles）
+#   S-1-4-...:(OI)(CI)(W,D,DC)         # 只有带该沙箱 SID 的令牌能删
+#   Mandatory Label\Low Mandatory Level
+# 插件管理器/普通终端里的 pnpm 不带该 SID，替换 node_modules 下的旧包目录时被拒绝 -> EPERM。
+# 修复: 备份 ACL（icacls /save /T）-> 根上 icacls /reset /T 恢复继承权限 -> 完整性级别设为
+#   Medium，再验证 deny 与 S-1-4-* 已消失。
+EPERM_RE = re.compile(r"ERR_PNPM_EPERM|EPERM[^\n]*(?:importPackage|rename|Permission denied)", re.I)
+SANDBOX_SID_RE = re.compile(r"S-1-4-\d+-\d+")
+
+
+def run_icacls(args, cwd=None, timeout: float = 600.0):
+    try:
+        p = subprocess.run(["icacls"] + list(args), cwd=cwd, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        return p.returncode, (p.stdout or b"").decode("utf-8", "replace")
+    except Exception as e:  # noqa: BLE001
+        return 1, str(e)
+
+
+def profile_acl_problems(profile: str):
+    """返回 profile 根目录上的沙箱权限问题列表；空列表表示正常（或非 Windows）。"""
+    if os.name != "nt":
+        return []
+    rc, out = run_icacls([profile])
+    if rc != 0:
+        return []
+    problems = []
+    for line in out.splitlines():
+        up = line.upper()
+        if "DENY" in up and "DC" in up:
+            problems.append("拒绝删除子项(DENY DC): " + line.strip())
+            break
+    sids = sorted(set(SANDBOX_SID_RE.findall(out)))
+    if sids:
+        problems.append("DSH 沙箱授权 SID: " + ", ".join(sids))
+    if "Low Mandatory Level" in out:
+        problems.append("低完整性级别(Low Mandatory Level)")
+    return problems
+
+
+def repair_profile_acl(profile: str) -> bool:
+    """备份并重置 profile 目录的 ACL；成功返回 True。非 Windows 直接返回 True。"""
+    problems = profile_acl_problems(profile)
+    if not problems:
+        return True
+    if os.name != "nt":
+        log("  ! 检测到非 Windows 环境，跳过 ACL 修复")
+        return False
+    parent, base = os.path.dirname(profile), os.path.basename(profile)
+    stamp = _dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+    acl_file = os.path.join(parent, "%s.acl-before-%s.acl" % (base, stamp))
+    txt_file = os.path.join(parent, "%s.acl-before-%s.txt" % (base, stamp))
+    log("  检测到 profile 目录残留沙箱权限: %s" % "; ".join(problems))
+    log("  备份原 ACL: %s" % acl_file)
+    rc, out = run_icacls([base, "/save", acl_file, "/T", "/C", "/Q"], cwd=parent)
+    if rc != 0 or not os.path.isfile(acl_file):
+        log("  ! ACL 备份失败: %s" % tail_lines(out, 5))
+        return False
+    rc, out = run_icacls([profile])
+    try:
+        with open(txt_file, "w", encoding="utf-8") as f:
+            f.write(out)
+    except Exception:  # noqa: BLE001
+        pass
+    log("  · 恢复继承权限: icacls <profile> /reset /T")
+    rc, out = run_icacls([profile, "/reset", "/T", "/C", "/Q"])
+    if rc != 0:
+        log("  ! icacls /reset 失败: %s" % tail_lines(out, 5))
+        log("  ! 可手动回滚: 在目录 %s 下执行 icacls . /restore \"%s\"" % (parent, acl_file))
+        return False
+    log("  · 完整性级别设为 Medium: icacls <profile> /setintegritylevel (OI)(CI)M /T")
+    rc, out = run_icacls([profile, "/setintegritylevel", "(OI)(CI)M", "/T", "/C", "/Q"])
+    if rc != 0:
+        log("  ! icacls /setintegritylevel 失败: %s" % tail_lines(out, 5))
+        log("  ! 可手动回滚: 在目录 %s 下执行 icacls . /restore \"%s\"" % (parent, acl_file))
+        return False
+    left = profile_acl_problems(profile)
+    if left:
+        log("  ! 修复后仍有权限问题: %s" % "; ".join(left))
+        log("  ! 可手动回滚: 在目录 %s 下执行 icacls . /restore \"%s\"" % (parent, acl_file))
+        return False
+    log("  ✓ profile 目录权限已恢复为普通继承权限")
+    log("  · 如需回滚: cd /d %s 然后 icacls . /restore \"%s\"" % (parent, acl_file))
+    return True
+
+
 ERR_RE = re.compile(
     r"No matching version found for ((?:@[^/\s@]+/)?[^@\s]+)@([^\s]+)(?: while fetching it from (\S+))?"
 )
@@ -427,6 +524,23 @@ def main() -> int:
         log("✗ PATH 里找不到 pnpm（需要先安装/在 DSH 环境里运行）")
         return 2
 
+    # ---- 第零阶段：检查 profile 目录是否残留 DSH 沙箱权限（导致 pnpm EPERM） ----
+    acl_problems = profile_acl_problems(profile)
+    acl_repaired = False
+    if acl_problems:
+        log("! 检测到 profile 目录残留 DSH 沙箱权限（普通终端/插件管理器的 pnpm 会报 EPERM）：")
+        for p in acl_problems:
+            log("    - %s" % p)
+        if args.dry_run:
+            log("[dry-run] 将会备份 ACL 并执行 icacls /reset /T、恢复 Medium 完整性级别（不写盘、不改权限）")
+        else:
+            if not repair_profile_acl(profile):
+                log("✗ profile 目录权限修复失败，pnpm 仍会报 EPERM")
+                return 1
+            acl_repaired = True
+    elif args.dry_run:
+        log("✓ profile 目录权限正常（无 Everyone DENY DC / 沙箱 SID / Low 完整性级别）")
+
     log("profile: %s" % profile)
     log("直接依赖 %d 个，开始检查 npmmirror 可满足性 ..." % len(deps))
 
@@ -472,10 +586,13 @@ def main() -> int:
         backup_file(ws_path, stamp)
         backed_up = True
 
-    if pins and args.dry_run:
-        log("\n[dry-run] 将会钉住以下 %d 个依赖（不写盘）：" % len(pins))
-        for name, (old_spec, target, url) in pins.items():
-            log("  %s: %r -> %s  (%s)" % (name, old_spec, url, target))
+    if args.dry_run:
+        if pins:
+            log("\n[dry-run] 将会钉住以下 %d 个依赖（不写盘）：" % len(pins))
+            for name, (old_spec, target, url) in pins.items():
+                log("  %s: %r -> %s  (%s)" % (name, old_spec, url, target))
+        else:
+            log("[dry-run] 无需钉 URL；不运行 pnpm（不写盘）")
         return 0
 
     if pins:
@@ -493,6 +610,12 @@ def main() -> int:
             log("✓ pnpm install 成功（第 %d 轮）" % round_no)
             ok = True
             break
+        if EPERM_RE.search(out) and not acl_repaired:
+            log("✗ pnpm install 报 EPERM（第 %d 轮），尝试修复 profile 目录权限 ..." % round_no)
+            if repair_profile_acl(profile):
+                acl_repaired = True
+                log("已修复 profile 目录权限，重试 pnpm install ...")
+                continue
         errs = ERR_RE.findall(out)
         log("✗ pnpm install 失败（退出码 %s），识别到 %d 处 NO_MATCHING_VERSION" % (rc, len(errs)))
         todo = []
@@ -563,6 +686,9 @@ def main() -> int:
             log("    %s" % url)
     else:
         log("本次无需钉新 URL（依赖已全部可解析）")
+    if acl_repaired:
+        log("本次已重置 profile 目录权限（备份 .acl 文件在上一级目录 desktop.acl-before-<时间>.acl，"
+            "需要回滚时在 profiles 目录下执行 icacls . /restore <该文件>）")
     return 0
 
 
